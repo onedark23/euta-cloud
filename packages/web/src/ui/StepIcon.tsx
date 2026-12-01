@@ -17,6 +17,7 @@ import {
   Pointer,
   Ruler,
   Sparkles,
+  Split,
   Square,
   SquareCheck,
   Upload,
@@ -45,6 +46,7 @@ const ICONS: Record<string, LucideIcon> = {
   expectDownload: Download,
   visual: Image,
   group: Folder,
+  branch: Split,
   ai: Sparkles,
   manual: UserCheck,
 };
