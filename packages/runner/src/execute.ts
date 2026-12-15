@@ -93,7 +93,8 @@ async function judgeInto(cfg: RunnerConfig, runDir: string, env: NodeJS.ProcessE
   clearTimeout(timer);
   try {
     if (code !== 0) throw new Error(`exit ${code ?? 'null'}: ${errTail.trim().slice(-500)}`);
-    const verdict = JSON.parse(out) as { verdict?: string };
+    // Mask every string value (a JSON-escaped secret would slip past a mask over the text).
+    const verdict = JSON.parse(out, (_k, v: unknown) => (typeof v === 'string' ? redact(v) : v)) as { verdict?: string };
     if (typeof verdict.verdict !== 'string') throw new Error('no verdict in the output');
     await writeFile(join(runDir, 'verdict.json'), `${redact(JSON.stringify(verdict, null, 2))}\n`);
     log.info('run judged', { ...tag, verdict: verdict.verdict });
@@ -320,7 +321,15 @@ export async function executeRun(run: ClaimedRun, deps: ExecuteDeps): Promise<Ru
     else if (stopReason === 'cancel') status = 'cancelled';
 
     // ── Verdict of a failed / error run, before the upload
-    if (runDir && runJson && (status === 'failed' || status === 'error') && existsSync(runJson)) await judgeInto(cfg, runDir, env, redact, log, tag);
+    if (runDir && runJson && (status === 'failed' || status === 'error') && existsSync(runJson)) {
+      // Keep the lease alive while judging (no engine events now); a lost lease shows at the upload.
+      const beat = setInterval(() => void client.events(run.runId, [], engineRunId).catch(() => undefined), run.heartbeatMs);
+      try {
+        await judgeInto(cfg, runDir, env, redact, log, tag);
+      } finally {
+        clearInterval(beat);
+      }
+    }
 
     // ── New baselines (existing ones are never replaced)
     if (status !== 'cancelled') {

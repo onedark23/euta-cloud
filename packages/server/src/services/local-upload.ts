@@ -15,6 +15,7 @@ import { AppError } from '../http.js';
 import { actorOf, type Principal, type ProjectRow } from './access.js';
 import { record } from './activity.js';
 import { extractTar, TarRejected } from './tar-upload.js';
+import { readUploadedVerdict } from './verdict.js';
 
 const JSON_MAX = 8 * 1024 * 1024;
 const ENGINE_STATUSES = ['passed', 'failed', 'error'] as const;
@@ -170,6 +171,8 @@ export async function uploadLocalRun(ctx: AppContext, principal: Principal, proj
     const actor = actorOf(principal);
     const status = rj.status as RunStatus;
     const s = rj.summary ?? {};
+    // The app judges its runs (ADR-052) — keep its verdict.json when the folder has one (ADR-055).
+    const verdict = status === 'failed' || status === 'error' ? await readUploadedVerdict(ctx, project.id, runId) : null;
     await ctx.db.transaction(async (tx) => {
       await tx.insert(runs).values({
         id: runId,
@@ -196,6 +199,7 @@ export async function uploadLocalRun(ctx: AppContext, principal: Principal, proj
         metrics,
         expects,
         error: typeof rj.error === 'string' ? rj.error.slice(0, 2000) : null,
+        verdict,
         resultFiles: 'present',
         resultBytes: res.bytes,
         localModified: !version,

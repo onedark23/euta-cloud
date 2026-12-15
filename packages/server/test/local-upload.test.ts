@@ -4,7 +4,9 @@
 import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { scriptHash } from '@euta/core';
+import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { runs } from '../src/db/schema.js';
 import { TestEnv } from './helpers.js';
 import { makeTar, projectFixture, saveScript, SIMPLE_SCRIPT, type ProjectFixture, type TarEntry } from './run-helpers.js';
 
@@ -87,6 +89,17 @@ describe('local run upload', () => {
     expect(listed.body.runs.map((x: { id: string }) => x.id)).toContain(r.body.id);
     const act = await env.req('GET', `/api/projects/${f.pid}/activity?kind=run.uploaded`, { cookie: f.viewer.cookie });
     expect(act.body.entries[0].summary).toMatch(/로컬 실행 올리기: up\.yaml v1/);
+  });
+
+  it("keeps the app's verdict.json of a failed run as the run verdict (ADR-055)", async () => {
+    const verdict = { verdict: 'failed', reason: 'value', stepId: '2.1', step: '제목 보임 확인', judgedAt: '2026-11-13T01:15:04.000Z' };
+    const r = await upload([...files(runJson(SOURCE_V1)), { name: 'verdict.json', body: JSON.stringify(verdict) }]);
+    expect(r.status).toBe(201);
+    const [row] = await env.ctx.db.select({ verdict: runs.verdict }).from(runs).where(eq(runs.id, r.body.id));
+    expect(row!.verdict).toEqual(verdict);
+    const passed = await upload([...files(runJson(SOURCE_V1, { status: 'passed' })), { name: 'verdict.json', body: JSON.stringify({ ...verdict, verdict: 'passed' }) }]);
+    const [p] = await env.ctx.db.select({ verdict: runs.verdict }).from(runs).where(eq(runs.id, passed.body.id));
+    expect(p!.verdict).toBeNull();
   });
 
   it('keeps the engine `manual` marker of run.json steps (nested too)', async () => {

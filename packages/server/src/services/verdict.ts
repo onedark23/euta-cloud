@@ -88,6 +88,7 @@ export function verdictOf(r: RunRow): { verdict: RunVerdict | { verdict: 'passed
   if (r.status === 'passed') return { verdict: { verdict: 'passed' } };
   if (r.status === 'failed' || r.status === 'error') {
     if (r.verdict) return { verdict: r.verdict };
+    if (r.source === 'local_upload') return { verdict: null, verdictNote: '판정 없음 — 올린 로컬 실행 폴더에 판정(verdict.json)이 없음' };
     return {
       verdict: null,
       verdictNote:
