@@ -3,16 +3,17 @@
 import { credentialNameSchema, credentialPutSchema, environmentCreateSchema, environmentUpdateSchema, type CredentialDto, type EnvironmentDto } from '@euta-cloud/shared';
 import { and, asc, eq, inArray } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
+import type * as z from 'zod';
 import type { AppContext } from '../context.js';
 import { credentials, environments, projects, users } from '../db/schema.js';
 import { credentialAad, encryptSecret } from '../crypto.js';
 import { AppError, notFound, parse } from '../http.js';
-import { actorOf, projectAccess, type ProjectRow } from '../services/access.js';
+import { actorOf, projectAccess, type Principal, type ProjectRow } from '../services/access.js';
 import type { Db } from '../db/index.js';
 import { record } from '../services/activity.js';
 import { checkPublicAddress } from '../services/address-check.js';
 
-type EnvRow = typeof environments.$inferSelect;
+export type EnvRow = typeof environments.$inferSelect;
 type EnvP = { Params: { id: string; envId: string } };
 type CredP = { Params: { id: string; envId: string; name: string } };
 
@@ -56,10 +57,54 @@ export async function environmentList(ctx: AppContext, project: ProjectRow): Pro
   return rows.map((r) => environmentDto(r, project.defaultEnvironmentId, names.get(r.id) ?? []));
 }
 
+/** Change an environment (REST PATCH + remote MCP `update_environment`, which sends name · vars only). Caller checked `environment.edit`. */
+export async function updateEnvironment(
+  ctx: AppContext,
+  principal: Principal,
+  project: ProjectRow,
+  env: EnvRow,
+  body: z.output<typeof environmentUpdateSchema>,
+): Promise<EnvironmentDto> {
+  const changes: Partial<typeof environments.$inferInsert> = {};
+  if (body.name !== undefined) changes.name = body.name;
+  if (body.vars !== undefined) changes.vars = body.vars;
+  if (body.allowedDomains !== undefined) changes.allowedDomains = body.allowedDomains;
+  if (body.baseUrl !== undefined && body.baseUrl !== env.baseUrl) {
+    const check = await checkPublicAddress(body.baseUrl, ctx.resolveHost);
+    changes.baseUrl = body.baseUrl;
+    changes.cloudRunnable = check.public;
+    changes.addressCheckReason = check.reason ?? null;
+    // Keep the default allowed domain in step with the address unless it was customized.
+    const oldHost = hostOf(env.baseUrl);
+    if (body.allowedDomains === undefined && env.allowedDomains.length === 1 && env.allowedDomains[0] === oldHost) changes.allowedDomains = [hostOf(body.baseUrl)];
+  }
+  try {
+    const updated = await ctx.db.transaction(async (tx) => {
+      const [u] = await tx.update(environments).set({ ...changes, updatedAt: ctx.clock.now(), updatedBy: principal.user.id }).where(eq(environments.id, env.id)).returning();
+      if (body.makeDefault === true) await tx.update(projects).set({ defaultEnvironmentId: env.id }).where(eq(projects.id, project.id));
+      if (body.makeDefault === false && project.defaultEnvironmentId === env.id) await tx.update(projects).set({ defaultEnvironmentId: null }).where(eq(projects.id, project.id));
+      await record(tx, ctx.feed, actorOf(principal), {
+        projectId: project.id,
+        kind: 'environment.updated',
+        summary: `환경 변경: ${u!.name}`,
+        targetType: 'environment',
+        targetId: env.id,
+        details: { fields: [...Object.keys(changes), ...(body.makeDefault !== undefined ? ['default'] : [])] },
+      });
+      return u!;
+    });
+    const defaultId = body.makeDefault === true ? env.id : body.makeDefault === false && project.defaultEnvironmentId === env.id ? null : project.defaultEnvironmentId;
+    const names = await credentialNamesOf(ctx.db, [env.id]);
+    return environmentDto(updated, defaultId, names.get(env.id) ?? []);
+  } catch (e) {
+    if (isUniqueViolation(e)) throw new AppError(409, 'NAME_TAKEN', `an environment named "${body.name}" already exists`);
+    throw e;
+  }
+}
+
 export async function environmentRoutes(app: FastifyInstance, ctx: AppContext) {
   const { db, feed } = ctx;
 
-  const credentialNames = (envIds: string[]) => credentialNamesOf(db, envIds);
   const dto = environmentDto;
 
   const loadEnv = async (projectId: string, envId: string) => {
@@ -113,42 +158,7 @@ export async function environmentRoutes(app: FastifyInstance, ctx: AppContext) {
   app.patch<EnvP>('/api/projects/:id/environments/:envId', async (req) => {
     const { project, principal } = await projectAccess(ctx, req, req.params.id, 'environment.edit');
     const env = await loadEnv(project.id, req.params.envId);
-    const body = parse(environmentUpdateSchema, req.body);
-    const changes: Partial<typeof environments.$inferInsert> = {};
-    if (body.name !== undefined) changes.name = body.name;
-    if (body.vars !== undefined) changes.vars = body.vars;
-    if (body.allowedDomains !== undefined) changes.allowedDomains = body.allowedDomains;
-    if (body.baseUrl !== undefined && body.baseUrl !== env.baseUrl) {
-      const check = await checkPublicAddress(body.baseUrl, ctx.resolveHost);
-      changes.baseUrl = body.baseUrl;
-      changes.cloudRunnable = check.public;
-      changes.addressCheckReason = check.reason ?? null;
-      // Keep the default allowed domain in step with the address unless it was customized.
-      const oldHost = hostOf(env.baseUrl);
-      if (body.allowedDomains === undefined && env.allowedDomains.length === 1 && env.allowedDomains[0] === oldHost) changes.allowedDomains = [hostOf(body.baseUrl)];
-    }
-    try {
-      const updated = await db.transaction(async (tx) => {
-        const [u] = await tx.update(environments).set({ ...changes, updatedAt: ctx.clock.now(), updatedBy: principal.user.id }).where(eq(environments.id, env.id)).returning();
-        if (body.makeDefault === true) await tx.update(projects).set({ defaultEnvironmentId: env.id }).where(eq(projects.id, project.id));
-        if (body.makeDefault === false && project.defaultEnvironmentId === env.id) await tx.update(projects).set({ defaultEnvironmentId: null }).where(eq(projects.id, project.id));
-        await record(tx, feed, actorOf(principal), {
-          projectId: project.id,
-          kind: 'environment.updated',
-          summary: `환경 변경: ${u!.name}`,
-          targetType: 'environment',
-          targetId: env.id,
-          details: { fields: [...Object.keys(changes), ...(body.makeDefault !== undefined ? ['default'] : [])] },
-        });
-        return u!;
-      });
-      const defaultId = body.makeDefault === true ? env.id : body.makeDefault === false && project.defaultEnvironmentId === env.id ? null : project.defaultEnvironmentId;
-      const names = await credentialNames([env.id]);
-      return dto(updated, defaultId, names.get(env.id) ?? []);
-    } catch (e) {
-      if (isUniqueViolation(e)) throw new AppError(409, 'NAME_TAKEN', `an environment named "${body.name}" already exists`);
-      throw e;
-    }
+    return updateEnvironment(ctx, principal, project, env, parse(environmentUpdateSchema, req.body));
   });
 
   app.delete<EnvP>('/api/projects/:id/environments/:envId', async (req, reply) => {

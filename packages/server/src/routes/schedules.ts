@@ -3,11 +3,12 @@
 import { cadenceToCron, SCHEDULE_TIMEZONE, scheduleCreateSchema, scheduleUpdateSchema, type Cadence, type ScheduleDto } from '@euta-cloud/shared';
 import { and, asc, desc, eq, inArray, isNull } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
+import type * as z from 'zod';
 import type { AppContext } from '../context.js';
 import type { DbOrTx } from '../db/index.js';
 import { environments, runs, schedules, scripts, scriptVersions, suites } from '../db/schema.js';
 import { AppError, notFound, parse } from '../http.js';
-import { actorOf, projectAccess, type ProjectRow } from '../services/access.js';
+import { actorOf, projectAccess, type Principal, type ProjectRow } from '../services/access.js';
 import { record } from '../services/activity.js';
 import { analyzeCron, CronError, nextOccurrence } from '../services/cron.js';
 import type { ScheduleRow } from '../services/scheduler.js';
@@ -124,8 +125,111 @@ async function loadSchedule(db: DbOrTx, projectId: string, scheduleId: string): 
   return s;
 }
 
-export async function scheduleRoutes(app: FastifyInstance, ctx: AppContext) {
+type ScheduleCreate = z.output<typeof scheduleCreateSchema>;
+type ScheduleUpdate = z.output<typeof scheduleUpdateSchema>;
+
+/** Create a schedule (REST POST + remote MCP `create_schedule`). Caller checked `schedule.manage`. */
+export async function createSchedule(ctx: AppContext, principal: Principal, project: ProjectRow, body: ScheduleCreate): Promise<ScheduleRow> {
   const { db, feed } = ctx;
+  await checkTarget(db, project.id, body);
+  const environmentId = body.environmentId ?? (await defaultEnvironment(db, project, body.suiteId));
+  await checkEnvironment(db, project.id, environmentId);
+  const { cron, intervalSec } = cronOf(body.cadence);
+  const now = ctx.clock.now();
+  const enabled = body.enabled ?? true;
+  const actor = actorOf(principal);
+  return db.transaction(async (tx) => {
+    const [s] = await tx
+      .insert(schedules)
+      .values({
+        projectId: project.id,
+        name: body.name,
+        kind: body.suiteId ? 'suite' : 'script',
+        scriptId: body.scriptId ?? null,
+        suiteId: body.suiteId ?? null,
+        environmentId,
+        cadence: body.cadence,
+        cron,
+        timezone: SCHEDULE_TIMEZONE,
+        intervalSec,
+        timeLimitSec: body.timeLimitSec ?? null,
+        retryOnFailure: body.retryOnFailure ?? false,
+        enabled,
+        nextRunAt: enabled ? nextOccurrence(cron, now) : null,
+        createdBy: principal.user.id,
+        createdByLabel: principal.user.name,
+        createdAt: now,
+        updatedAt: now,
+        updatedBy: principal.user.id,
+      })
+      .returning();
+    await record(tx, feed, actor, {
+      projectId: project.id,
+      kind: 'schedule.created',
+      summary: `예약 만들기: ${body.name} (${cron})`,
+      targetType: 'schedule',
+      targetId: s!.id,
+      details: { cron, enabled },
+    });
+    return s!;
+  });
+}
+
+/** Change a schedule (REST PATCH + remote MCP `update_schedule`). Caller checked `schedule.manage`. */
+export async function updateSchedule(ctx: AppContext, principal: Principal, project: ProjectRow, scheduleId: string, body: ScheduleUpdate): Promise<ScheduleRow> {
+  const { db, feed } = ctx;
+  const cur = await loadSchedule(db, project.id, scheduleId);
+  await checkTarget(db, project.id, body);
+  if (body.environmentId) await checkEnvironment(db, project.id, body.environmentId);
+  const now = ctx.clock.now();
+  const changes: Partial<typeof schedules.$inferInsert> = { updatedAt: now, updatedBy: principal.user.id };
+  if (body.name !== undefined) changes.name = body.name;
+  if (body.scriptId !== undefined) Object.assign(changes, { kind: 'script', scriptId: body.scriptId, suiteId: null });
+  if (body.suiteId !== undefined) Object.assign(changes, { kind: 'suite', suiteId: body.suiteId, scriptId: null });
+  if (body.environmentId !== undefined) changes.environmentId = body.environmentId;
+  if (body.timeLimitSec !== undefined) changes.timeLimitSec = body.timeLimitSec;
+  if (body.retryOnFailure !== undefined) changes.retryOnFailure = body.retryOnFailure;
+  let cron = cur.cron;
+  if (body.cadence !== undefined) {
+    const c = cronOf(body.cadence);
+    cron = c.cron;
+    Object.assign(changes, { cadence: body.cadence, cron: c.cron, intervalSec: c.intervalSec });
+  }
+  const enabled = body.enabled ?? cur.enabled;
+  if (body.enabled !== undefined) {
+    changes.enabled = body.enabled;
+    if (body.enabled) changes.disabledReason = null;
+  }
+  // Re-plan from now when (re-)enabled or the cadence changed — a disabled period is never "missed".
+  if (!enabled) changes.nextRunAt = null;
+  else if (body.cadence !== undefined || (body.enabled && !cur.enabled) || !cur.nextRunAt) changes.nextRunAt = nextOccurrence(cron, now);
+  return db.transaction(async (tx) => {
+    const [s] = await tx.update(schedules).set(changes).where(eq(schedules.id, cur.id)).returning();
+    const fields = Object.keys(body);
+    await record(tx, feed, actorOf(principal), {
+      projectId: project.id,
+      kind: 'schedule.updated',
+      summary: `예약 변경: ${s!.name} (${fields.join(', ') || '없음'})`,
+      targetType: 'schedule',
+      targetId: s!.id,
+      details: { fields },
+    });
+    return s!;
+  });
+}
+
+/** Delete a schedule (REST DELETE + remote MCP `delete_schedule`). Caller checked `schedule.manage`. */
+export async function deleteSchedule(ctx: AppContext, principal: Principal, project: ProjectRow, scheduleId: string): Promise<ScheduleRow> {
+  const cur = await loadSchedule(ctx.db, project.id, scheduleId);
+  await ctx.db.transaction(async (tx) => {
+    await tx.delete(schedules).where(eq(schedules.id, cur.id));
+    await record(tx, ctx.feed, actorOf(principal), { projectId: project.id, kind: 'schedule.deleted', summary: `예약 삭제: ${cur.name}`, targetType: 'schedule', targetId: cur.id });
+  });
+  return cur;
+}
+
+export async function scheduleRoutes(app: FastifyInstance, ctx: AppContext) {
+  const { db } = ctx;
   const base = '/api/projects/:id/schedules';
 
   app.get<P>(base, async (req) => {
@@ -141,49 +245,7 @@ export async function scheduleRoutes(app: FastifyInstance, ctx: AppContext) {
 
   app.post<P>(base, async (req, reply) => {
     const { project, principal } = await projectAccess(ctx, req, req.params.id, 'schedule.manage');
-    const body = parse(scheduleCreateSchema, req.body);
-    await checkTarget(db, project.id, body);
-    const environmentId = body.environmentId ?? (await defaultEnvironment(db, project, body.suiteId));
-    await checkEnvironment(db, project.id, environmentId);
-    const { cron, intervalSec } = cronOf(body.cadence);
-    const now = ctx.clock.now();
-    const enabled = body.enabled ?? true;
-    const actor = actorOf(principal);
-    const row = await db.transaction(async (tx) => {
-      const [s] = await tx
-        .insert(schedules)
-        .values({
-          projectId: project.id,
-          name: body.name,
-          kind: body.suiteId ? 'suite' : 'script',
-          scriptId: body.scriptId ?? null,
-          suiteId: body.suiteId ?? null,
-          environmentId,
-          cadence: body.cadence,
-          cron,
-          timezone: SCHEDULE_TIMEZONE,
-          intervalSec,
-          timeLimitSec: body.timeLimitSec ?? null,
-          retryOnFailure: body.retryOnFailure ?? false,
-          enabled,
-          nextRunAt: enabled ? nextOccurrence(cron, now) : null,
-          createdBy: principal.user.id,
-          createdByLabel: principal.user.name,
-          createdAt: now,
-          updatedAt: now,
-          updatedBy: principal.user.id,
-        })
-        .returning();
-      await record(tx, feed, actor, {
-        projectId: project.id,
-        kind: 'schedule.created',
-        summary: `예약 만들기: ${body.name} (${cron})`,
-        targetType: 'schedule',
-        targetId: s!.id,
-        details: { cron, enabled },
-      });
-      return s!;
-    });
+    const row = await createSchedule(ctx, principal, project, parse(scheduleCreateSchema, req.body));
     reply.status(201);
     return (await scheduleDtos(ctx, [row]))[0]!;
   });
@@ -191,54 +253,12 @@ export async function scheduleRoutes(app: FastifyInstance, ctx: AppContext) {
   app.patch<SP>(`${base}/:scheduleId`, async (req) => {
     const { project, principal } = await projectAccess(ctx, req, req.params.id, 'schedule.manage');
     const body = parse(scheduleUpdateSchema, req.body);
-    const cur = await loadSchedule(db, project.id, req.params.scheduleId);
-    await checkTarget(db, project.id, body);
-    if (body.environmentId) await checkEnvironment(db, project.id, body.environmentId);
-    const now = ctx.clock.now();
-    const changes: Partial<typeof schedules.$inferInsert> = { updatedAt: now, updatedBy: principal.user.id };
-    if (body.name !== undefined) changes.name = body.name;
-    if (body.scriptId !== undefined) Object.assign(changes, { kind: 'script', scriptId: body.scriptId, suiteId: null });
-    if (body.suiteId !== undefined) Object.assign(changes, { kind: 'suite', suiteId: body.suiteId, scriptId: null });
-    if (body.environmentId !== undefined) changes.environmentId = body.environmentId;
-    if (body.timeLimitSec !== undefined) changes.timeLimitSec = body.timeLimitSec;
-    if (body.retryOnFailure !== undefined) changes.retryOnFailure = body.retryOnFailure;
-    let cron = cur.cron;
-    if (body.cadence !== undefined) {
-      const c = cronOf(body.cadence);
-      cron = c.cron;
-      Object.assign(changes, { cadence: body.cadence, cron: c.cron, intervalSec: c.intervalSec });
-    }
-    const enabled = body.enabled ?? cur.enabled;
-    if (body.enabled !== undefined) {
-      changes.enabled = body.enabled;
-      if (body.enabled) changes.disabledReason = null;
-    }
-    // Re-plan from now when (re-)enabled or the cadence changed — a disabled period is never "missed".
-    if (!enabled) changes.nextRunAt = null;
-    else if (body.cadence !== undefined || (body.enabled && !cur.enabled) || !cur.nextRunAt) changes.nextRunAt = nextOccurrence(cron, now);
-    const row = await db.transaction(async (tx) => {
-      const [s] = await tx.update(schedules).set(changes).where(eq(schedules.id, cur.id)).returning();
-      const fields = Object.keys(body);
-      await record(tx, feed, actorOf(principal), {
-        projectId: project.id,
-        kind: 'schedule.updated',
-        summary: `예약 변경: ${s!.name} (${fields.join(', ') || '없음'})`,
-        targetType: 'schedule',
-        targetId: s!.id,
-        details: { fields },
-      });
-      return s!;
-    });
-    return (await scheduleDtos(ctx, [row]))[0]!;
+    return (await scheduleDtos(ctx, [await updateSchedule(ctx, principal, project, req.params.scheduleId, body)]))[0]!;
   });
 
   app.delete<SP>(`${base}/:scheduleId`, async (req, reply) => {
     const { project, principal } = await projectAccess(ctx, req, req.params.id, 'schedule.manage');
-    const cur = await loadSchedule(db, project.id, req.params.scheduleId);
-    await db.transaction(async (tx) => {
-      await tx.delete(schedules).where(eq(schedules.id, cur.id));
-      await record(tx, feed, actorOf(principal), { projectId: project.id, kind: 'schedule.deleted', summary: `예약 삭제: ${cur.name}`, targetType: 'schedule', targetId: cur.id });
-    });
+    await deleteSchedule(ctx, principal, project, req.params.scheduleId);
     return reply.status(204).send();
   });
 }
