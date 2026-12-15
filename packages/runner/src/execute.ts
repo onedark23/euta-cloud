@@ -1,8 +1,8 @@
 // One run, end to end (SPEC 러너 프로토콜 · ARCH 실행 흐름): fresh temp dir → baselines → one-time
 // credentials into a 0600 secrets file (deleted as soon as the engine has read it) → `euta run
 // --cloud --allowed-domains …` child process with a clean environment → steps.jsonl tailed to the
-// server in batches (lease renewal + stop signal) → SIGTERM/SIGKILL on cancel/time limit → tar
-// upload with retries → finish → temp dir removed.
+// server in batches (lease renewal + stop signal) → SIGTERM/SIGKILL on cancel/time limit → verdict of
+// a failed run (`euta judge`) → tar upload with retries → finish → temp dir removed.
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, open, readdir, readFile, rm, writeFile } from 'node:fs/promises';
@@ -63,6 +63,45 @@ export function engineArgs(run: ClaimedRun, paths: { script: string; runsDir: st
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Upper bound for `euta judge` (its snapshot reading stops at 20 s; browser start and the rest fit easily). */
+export const JUDGE_TIMEOUT_MS = 90_000;
+
+/**
+ * Verdict of a failed / error run (ADR-051 · ADR-055): `euta judge <run-dir> --json` in the same clean
+ * environment as the engine — it needs the browser for the DOM snapshots, which only the runner has.
+ * Written (redacted) to `verdict.json` in the run folder and uploaded with it; the server adds the
+ * project's setup groups. Never fails the run.
+ */
+async function judgeInto(cfg: RunnerConfig, runDir: string, env: NodeJS.ProcessEnv, redact: (s: string) => string, log: Logger, tag: { runId: string }): Promise<void> {
+  const child = spawn(process.execPath, [cfg.cliPath, 'judge', runDir, '--json'], { cwd: runDir, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '';
+  let errTail = '';
+  child.stdout?.on('data', (c: Buffer) => (out += c.toString('utf8')));
+  child.stderr?.on('data', (c: Buffer) => (errTail = (errTail + c.toString('utf8')).slice(-2000)));
+  const timer = setTimeout(() => {
+    try {
+      if (child.pid) process.kill(-child.pid, 'SIGKILL');
+    } catch {
+      /* already gone */
+    }
+  }, JUDGE_TIMEOUT_MS);
+  const code = await new Promise<number | null>((resolve) => {
+    child.on('close', (c) => resolve(c));
+    child.on('error', () => resolve(null));
+  });
+  clearTimeout(timer);
+  try {
+    if (code !== 0) throw new Error(`exit ${code ?? 'null'}: ${errTail.trim().slice(-500)}`);
+    const verdict = JSON.parse(out) as { verdict?: string };
+    if (typeof verdict.verdict !== 'string') throw new Error('no verdict in the output');
+    await writeFile(join(runDir, 'verdict.json'), `${redact(JSON.stringify(verdict, null, 2))}\n`);
+    log.info('run judged', { ...tag, verdict: verdict.verdict });
+  } catch (e) {
+    log.warn('judge failed — the run has no verdict', { ...tag, err: redact((e as Error).message) });
+  }
+}
+
 const safeName = (n: string) => (/^[A-Za-z0-9._-]{1,120}\.ya?ml$/i.test(n) ? n : 'script.yaml');
 
 async function retry<T>(attempts: number, baseMs: number, fn: () => Promise<T>, giveUp: (e: unknown) => boolean): Promise<T> {
@@ -279,6 +318,9 @@ export async function executeRun(run: ClaimedRun, deps: ExecuteDeps): Promise<Ru
     }
     if (stopReason === 'timeout') status = 'timeout';
     else if (stopReason === 'cancel') status = 'cancelled';
+
+    // ── Verdict of a failed / error run, before the upload
+    if (runDir && runJson && (status === 'failed' || status === 'error') && existsSync(runJson)) await judgeInto(cfg, runDir, env, redact, log, tag);
 
     // ── New baselines (existing ones are never replaced)
     if (status !== 'cancelled') {

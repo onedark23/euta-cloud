@@ -12,6 +12,7 @@ import { credentials, environments, runs } from '../db/schema.js';
 import { AppError, notFound } from '../http.js';
 import { afterTerminal, runnerActor, SYSTEM_ACTOR, type RunRow } from './runs.js';
 import { extractTar } from './tar-upload.js';
+import { verdictAtFinish } from './verdict.js';
 
 /** Upper bound for the claim long-poll. */
 export const MAX_CLAIM_WAIT_MS = 25_000;
@@ -267,6 +268,17 @@ export async function storeResult(ctx: AppContext, runId: string, runnerId: stri
 /** Final state — only after the result upload (or with `uploadFailed` → aborted). */
 export async function finishRun(ctx: AppContext, runId: string, body: FinishRequest): Promise<RunRow> {
   if (!(RUNNER_FINISH_STATUSES as readonly string[]).includes(body.status)) throw new AppError(422, 'VALIDATION_FAILED', `invalid finish status ${String(body.status)}`);
+  // Verdict of a failed / error run (ADR-055) — read before the transaction; never fails the finish.
+  let verdict: RunRow['verdict'] = null;
+  if (!body.uploadFailed && (body.status === 'failed' || body.status === 'error')) {
+    const [pre] = await ctx.db.select().from(runs).where(eq(runs.id, runId));
+    if (pre?.resultFiles === 'present') {
+      verdict = await verdictAtFinish(ctx, pre).catch((e: Error) => {
+        ctx.log.warn({ runId, err: e.message }, 'run verdict not stored');
+        return null;
+      });
+    }
+  }
   return ctx.db.transaction(async (tx) => {
     const r = await ownedRun(tx, runId, body.runnerId);
     if (!body.uploadFailed && r.resultFiles !== 'present') throw new AppError(409, 'RESULT_NOT_UPLOADED', 'upload the result folder before finishing the run');
@@ -291,6 +303,7 @@ export async function finishRun(ctx: AppContext, runId: string, body: FinishRequ
         leaseExpiresAt: null,
         ...(body.summary ? { summary: body.summary } : {}),
         ...(typeof body.durationMs === 'number' ? { durationMs: Math.round(body.durationMs) } : {}),
+        verdict: status === 'failed' || status === 'error' ? verdict : null,
       })
       .where(eq(runs.id, r.id))
       .returning();

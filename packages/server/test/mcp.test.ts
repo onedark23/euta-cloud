@@ -1,10 +1,11 @@
 // Remote MCP (SPEC_클라우드-MCP 완료 기준): SDK client over Streamable HTTP against the real server —
 // tool list, read tools, save (success · conflict · validation failure), run request · get_run ·
-// cancel, result files (image · text · expired), permissions (read token · viewer), 401 cases,
+// cancel, result files (image · text · expired), verdicts, schedule writes, environment name/vars
+// (address · allowed domains · credentials untouched), permissions (read token · viewer), 401 cases,
 // rate limit, activity attribution and plaintext-credential scans over every tool result.
 import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { apikeys, projects, runs } from '../src/db/schema.js';
+import { apikeys, credentials, environments, projects, runs } from '../src/db/schema.js';
 import { MCP_TOOL_NAMES } from '../src/mcp/tools.js';
 import { INVALID_SCRIPT, TestEnv, VALID_SCRIPT } from './helpers.js';
 import { issueToken, McpRecorder, rawMcpPost, type McpSession } from './mcp-helpers.js';
@@ -21,6 +22,19 @@ target:
   baseUrl: \${env.BASE_URL}
 steps:
   - goto: "/?p=\${secrets.USER_PASSWORD}"
+`;
+// Three scripts share the first top-level group → it is setup (K = 3); the second step differs.
+const SETUP_SCRIPT = (n: number) => `version: 1
+name: Setup ${n}
+target:
+  baseUrl: \${env.BASE_URL}
+steps:
+  - group:
+      name: 허브로 이동
+      steps:
+        - goto: /hub
+        - click: { target: { role: link, name: 카탈로그 } }
+  - expect: { url: /catalog/${n} }
 `;
 const MISSING_CRED_SCRIPT = `version: 1
 name: Missing
@@ -62,13 +76,16 @@ describe('remote MCP endpoint', () => {
     await env?.close();
   });
 
-  it('advertises exactly the SPEC tools (no session_*, no schedule/env/credential/member writes)', async () => {
+  it('advertises exactly the SPEC tools (no session_*, no env address/credential/member writes)', async () => {
     const { tools } = await editor.client.listTools();
     expect(tools.map((t) => t.name).sort()).toEqual([...MCP_TOOL_NAMES].sort());
-    expect(tools).toHaveLength(14);
+    expect(tools).toHaveLength(18);
     const ro = new Map(tools.map((t) => [t.name, t.annotations?.readOnlyHint]));
-    for (const w of ['save_script', 'run_script', 'cancel_run']) expect(ro.get(w)).toBe(false);
-    for (const r of ['list_projects', 'get_project', 'read_script', 'get_run']) expect(ro.get(r)).toBe(true);
+    for (const w of ['save_script', 'run_script', 'cancel_run', 'create_schedule', 'update_schedule', 'delete_schedule', 'update_environment']) expect(ro.get(w)).toBe(false);
+    for (const r of ['list_projects', 'get_project', 'read_script', 'get_run', 'list_runs', 'list_schedules']) expect(ro.get(r)).toBe(true);
+    // update_environment advertises name · vars only.
+    const envTool = tools.find((t) => t.name === 'update_environment')!;
+    expect(Object.keys(envTool.inputSchema.properties ?? {}).sort()).toEqual(['environment', 'name', 'projectId', 'vars']);
     expect(editor.client.getInstructions()).toContain('read_script before save_script');
     // Stateless Streamable HTTP: no standalone server-to-client stream.
     const get = await fetch(new URL('/mcp', url), { headers: { authorization: `Bearer ${tokens.read!.token}`, accept: 'text/event-stream' } });
@@ -295,6 +312,151 @@ describe('remote MCP endpoint', () => {
     expect(l.data[0].nextRunAt).toBeTruthy();
   });
 
+  it('verdict: get_run · list_runs carry it — runner verdict + setup groups (blocked), passed, kept after files expire, null + why otherwise', async () => {
+    for (const n of [1, 2, 3]) await saveScript(env, f, `setup/s${n}.yaml`, SETUP_SCRIPT(n));
+    const runner = new FakeRunner(env);
+    const finish = async (path: string, status: 'passed' | 'failed', verdict?: Record<string, unknown>) => {
+      const q = await editor.call('run_script', { projectId: f.pid, scriptPath: path });
+      expect(q.isError).toBe(false);
+      const claim = await runner.claim();
+      expect(claim.body.runId).toBe(q.data.runId);
+      const files = [{ name: 'run.json', body: JSON.stringify({ status }) }, ...(verdict ? [{ name: 'verdict.json', body: JSON.stringify(verdict) }] : [])];
+      expect((await runner.complete(q.data.runId, status, files)).status).toBe(200);
+      return q.data.runId as string;
+    };
+    const judgedAt = new Date().toISOString();
+
+    // Failure inside the shared first group: the runner said "failed · missing", the project says setup → blocked.
+    const target = { spec: { role: 'link', name: '카탈로그' }, kind: 'user', count: 0 };
+    const blocked = await finish('setup/s1.yaml', 'failed', { verdict: 'failed', reason: 'missing', stepId: '1.2', step: "'카탈로그' 링크 클릭", error: 'element not found', target, judgedAt });
+    const g1 = await readOnly.call('get_run', { runId: blocked });
+    expect(g1.data.verdict).toMatchObject({ verdict: 'blocked', stepId: '1.2', blockedBy: { stepId: '1', name: '허브로 이동' }, target, error: 'element not found' });
+    expect(g1.data.verdict).not.toHaveProperty('reason');
+
+    // Failure in the script's own check stays as the runner judged it.
+    const value = await finish('setup/s2.yaml', 'failed', { verdict: 'failed', reason: 'value', stepId: '2', step: '주소 확인', judgedAt });
+    expect((await readOnly.call('get_run', { runId: value })).data.verdict).toMatchObject({ verdict: 'failed', reason: 'value', stepId: '2' });
+
+    const passed = await finish('setup/s3.yaml', 'passed');
+    expect((await readOnly.call('get_run', { runId: passed })).data.verdict).toEqual({ verdict: 'passed' });
+
+    // No verdict.json (older runner / judge failed) → null + why.
+    const none = await finish('setup/s3.yaml', 'failed');
+    const g4 = await readOnly.call('get_run', { runId: none });
+    expect(g4.data.verdict).toBeNull();
+    expect(g4.data.verdictNote).toContain('판정 없음');
+
+    // list_runs: the short form per run.
+    const list = (await readOnly.call('list_runs', { projectId: f.pid, limit: 50 })).data as { id: string; status: string; verdict: unknown; verdictNote?: string }[];
+    const byId = new Map(list.map((r) => [r.id, r]));
+    expect(byId.get(blocked)!.verdict).toEqual({ verdict: 'blocked', stepId: '1.2', step: "'카탈로그' 링크 클릭", blockedBy: { stepId: '1', name: '허브로 이동' } });
+    expect(byId.get(value)!.verdict).toEqual({ verdict: 'failed', reason: 'value', stepId: '2', step: '주소 확인' });
+    expect(byId.get(passed)!.verdict).toEqual({ verdict: 'passed' });
+    expect(byId.get(none)!.verdict).toBeNull();
+    const cancelled = list.find((r) => r.status === 'cancelled')!;
+    expect(cancelled).toMatchObject({ verdict: null, verdictNote: '판정 대상 아님 — 취소' });
+
+    // Stored on the run: still there after the result files expire.
+    await env.ctx.db.update(runs).set({ resultFiles: 'expired' }).where(eq(runs.id, blocked));
+    expect((await readOnly.call('get_run', { runId: blocked })).data).toMatchObject({ resultFiles: 'expired', verdict: { verdict: 'blocked' } });
+  });
+
+  it('schedules: create · update · delete with the web rules; read token and viewer refused; AI attribution', async () => {
+    const daily = { kind: 'daily', time: '02:30' };
+    const c = await editor.call('create_schedule', { projectId: f.pid, name: 'AI nightly', scriptPath: 'login.yaml', cadence: daily });
+    expect(c.isError).toBe(false);
+    expect(c.data).toMatchObject({ name: 'AI nightly', enabled: true, cron: '30 2 * * *', environment: { id: f.envId, name: 'dev' }, target: { kind: 'script', script: { path: 'login.yaml' } } });
+    expect(c.data.nextRunAt).toBeTruthy();
+    const id = c.data.id as string;
+
+    // The web's checks: minimum interval, existing target / environment, one target.
+    const often = await editor.call('create_schedule', { projectId: f.pid, name: 'x', scriptPath: 'login.yaml', cadence: { kind: 'cron', expression: '*/5 * * * *' } });
+    expect(often).toMatchObject({ isError: true, data: { code: 'VALIDATION_FAILED' } });
+    expect(often.data.error).toContain('at least 10 minutes');
+    expect((await editor.call('create_schedule', { projectId: f.pid, name: 'x', scriptPath: 'nope.yaml', cadence: daily })).data.error).toMatch(/찾을 수 없음/);
+    expect((await editor.call('create_schedule', { projectId: f.pid, name: 'x', scriptPath: 'login.yaml', environment: 'prod', cadence: daily })).data.error).toMatch(/환경을 찾을 수 없음/);
+    expect((await editor.call('create_schedule', { projectId: f.pid, name: 'x', scriptPath: 'login.yaml', suite: 'any', cadence: daily })).isError).toBe(true);
+    expect((await editor.call('create_schedule', { projectId: f.pid, name: 'x', scriptPath: 'login.yaml', cadence: { kind: 'daily', time: '25:00' } })).isError).toBe(true);
+
+    // Permissions: token permission ∧ role (schedule.manage = editor+).
+    const ro = await readOnly.call('create_schedule', { projectId: f.pid, name: 'ro', scriptPath: 'login.yaml', cadence: daily });
+    expect(ro).toMatchObject({ isError: true, data: { code: 'FORBIDDEN' } });
+    expect(ro.data.error).toContain('읽기 전용 토큰');
+    const vw = await viewer.call('update_schedule', { projectId: f.pid, schedule: id, enabled: false });
+    expect(vw).toMatchObject({ isError: true, data: { code: 'FORBIDDEN' } });
+    expect(vw.data.error).toContain('보기 역할');
+    expect((await viewer.call('delete_schedule', { projectId: f.pid, schedule: id })).data.code).toBe('FORBIDDEN');
+    expect((await readOnly.call('delete_schedule', { projectId: f.pid, schedule: id })).data.code).toBe('FORBIDDEN');
+
+    // Update by name: rename, cadence, off → no next run; on again → planned.
+    const u = await editor.call('update_schedule', { projectId: f.pid, schedule: 'AI nightly', name: 'AI weekly', cadence: { kind: 'weekly', dayOfWeek: 1, time: '06:00' }, enabled: false });
+    expect(u.data).toMatchObject({ id, name: 'AI weekly', cron: '0 6 * * 1', enabled: false, nextRunAt: null });
+    expect((await editor.call('update_schedule', { projectId: f.pid, schedule: id, enabled: true })).data.nextRunAt).toBeTruthy();
+    expect((await editor.call('update_schedule', { projectId: f.pid, schedule: id })).data.error).toContain('바꿀 내용이 없습니다');
+    expect((await editor.call('update_schedule', { projectId: f.pid, schedule: 'ghost', enabled: false })).data.error).toContain('예약을 찾을 수 없음');
+    expect((await env.req('GET', `/api/projects/${f.pid}/schedules/${id}`, { cookie: f.owner.cookie })).body).toMatchObject({ name: 'AI weekly', enabled: true, cron: '0 6 * * 1' });
+
+    const d = await editor.call('delete_schedule', { projectId: f.pid, schedule: 'AI weekly' });
+    expect(d.data).toEqual({ deleted: true, id, name: 'AI weekly' });
+    expect((await env.req('GET', `/api/projects/${f.pid}/schedules/${id}`, { cookie: f.owner.cookie })).status).toBe(404);
+
+    const act = (await env.req('GET', `/api/projects/${f.pid}/activity?kind=schedule`, { cookie: f.owner.cookie })).body.entries.filter((e: { target: { id: string } }) => e.target.id === id);
+    expect(act.map((e: { kind: string }) => e.kind).sort()).toEqual(['schedule.created', 'schedule.deleted', 'schedule.updated', 'schedule.updated']);
+    for (const e of act) expect(e.actor).toEqual({ type: 'ai', id: f.editor.id, label: 'AI — editor (mcp-editor)' });
+  });
+
+  it('update_environment: name · vars only — address, allowed domains and test credentials never change', async () => {
+    const envRow = async () => (await env.ctx.db.select().from(environments).where(eq(environments.id, f.envId)))[0]!;
+    const credRows = async () =>
+      (await env.ctx.db.select().from(credentials).where(eq(credentials.environmentId, f.envId))).map((c) => [c.name, c.ciphertext, c.updatedAt.getTime()]).sort();
+    const before = await envRow();
+    const credBefore = await credRows();
+
+    const v = await editor.call('update_environment', { projectId: f.pid, environment: 'dev', vars: { LANDING: '/home' } });
+    expect(v.isError).toBe(false);
+    expect(v.data).toMatchObject({ id: f.envId, name: 'dev', vars: { LANDING: '/home' }, baseUrl: before.baseUrl, allowedDomains: before.allowedDomains, credentialNames: ['USER_EMAIL', 'USER_PASSWORD'] });
+    // A name-only change keeps the variables.
+    const n = await editor.call('update_environment', { projectId: f.pid, environment: f.envId, name: 'dev-renamed' });
+    expect(n.data).toMatchObject({ name: 'dev-renamed', vars: { LANDING: '/home' }, isDefault: true });
+
+    // Address · allowed domains · credentials (and anything else) are refused, nothing changes.
+    for (const bad of [
+      { baseUrl: 'https://evil.example.net' },
+      { allowedDomains: ['evil.example.net'] },
+      { credentials: { USER_PASSWORD: 'stolen-value' } },
+      { name: 'sneaky', baseUrl: 'https://evil.example.net' },
+      { makeDefault: false },
+    ]) {
+      const r = await owner.call('update_environment', { projectId: f.pid, environment: 'dev-renamed', ...bad });
+      expect(r).toMatchObject({ isError: true, data: { code: 'FIELD_NOT_ALLOWED' } });
+      expect(r.data.error).toContain('웹 · 앱');
+    }
+    expect((await editor.call('update_environment', { projectId: f.pid, environment: 'dev-renamed', vars: { API_TOKEN: 'x' } })).data.code).toBe('VALIDATION_FAILED');
+    expect((await editor.call('update_environment', { projectId: f.pid, environment: 'dev-renamed' })).data.error).toContain('바꿀 내용이 없습니다');
+    expect((await editor.call('update_environment', { projectId: f.pid, environment: 'prod', name: 'x' })).data.error).toMatch(/환경을 찾을 수 없음/);
+    await env.req('POST', `/api/projects/${f.pid}/environments`, { cookie: f.owner.cookie, body: { name: 'staging', baseUrl: 'https://staging.example.com' } });
+    expect((await editor.call('update_environment', { projectId: f.pid, environment: 'dev-renamed', name: 'staging' })).data.code).toBe('NAME_TAKEN');
+
+    const ro = await readOnly.call('update_environment', { projectId: f.pid, environment: 'dev-renamed', name: 'ro' });
+    expect(ro).toMatchObject({ isError: true, data: { code: 'FORBIDDEN' } });
+    expect(ro.data.error).toContain('읽기 전용 토큰');
+    expect((await viewer.call('update_environment', { projectId: f.pid, environment: 'dev-renamed', name: 'vw' })).data.error).toContain('보기 역할');
+
+    const after = await envRow();
+    expect(after).toMatchObject({ name: 'dev-renamed', baseUrl: before.baseUrl, allowedDomains: before.allowedDomains, cloudRunnable: before.cloudRunnable });
+    expect(await credRows()).toEqual(credBefore);
+    expect((await env.ctx.db.select().from(projects).where(eq(projects.id, f.pid)))[0]!.defaultEnvironmentId).toBe(f.envId);
+
+    const act = (await env.req('GET', `/api/projects/${f.pid}/activity?kind=environment`, { cookie: f.owner.cookie })).body.entries.filter(
+      (e: { kind: string; target: { id: string } }) => e.kind === 'environment.updated' && e.target.id === f.envId,
+    );
+    expect(act.map((e: { details: { fields: string[] } }) => e.details.fields)).toEqual([['name'], ['vars']]);
+    for (const e of act) expect(e.actor.label).toBe('AI — editor (mcp-editor)');
+
+    // Back to the fixture state for the tests after this one.
+    expect((await editor.call('update_environment', { projectId: f.pid, environment: 'dev-renamed', name: 'dev', vars: {} })).isError).toBe(false);
+  });
+
   it('rate limit: 120 calls per token per minute → HTTP 429', async () => {
     const t = await issueToken(env, f.owner.cookie, 'burst', 'read');
     const statuses: number[] = [];
@@ -310,9 +472,9 @@ describe('remote MCP endpoint', () => {
 
   it('credential values appear in no tool result and no log line', async () => {
     const all = rec.results.join('\n');
-    expect(rec.results.length).toBeGreaterThan(40);
+    expect(rec.results.length).toBeGreaterThan(80);
     expect(all).toContain('USER_PASSWORD'); // names are fine…
-    for (const needle of [EMAIL_VALUE, PASSWORD_VALUE, encodeURIComponent(EMAIL_VALUE), 'SIGNATURE-SECRET-123', ...Object.values(tokens).map((t) => t.token)]) {
+    for (const needle of [EMAIL_VALUE, PASSWORD_VALUE, encodeURIComponent(EMAIL_VALUE), 'SIGNATURE-SECRET-123', 'stolen-value', ...Object.values(tokens).map((t) => t.token)]) {
       expect(all).not.toContain(needle); // …values never
       expect(env.logs.join('\n')).not.toContain(needle);
     }

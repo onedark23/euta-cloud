@@ -2,6 +2,7 @@
 // Drizzle adapter maps them), then euta cloud tables. SQL names are snake_case.
 // Runs (= the run queue, ADR-020 §2) come after the change feed, then schedules and notifications (C3).
 import { randomUUID } from 'node:crypto';
+import type { RunVerdict } from '@euta/core';
 import { sql } from 'drizzle-orm';
 import {
   type AnyPgColumn,
@@ -420,6 +421,8 @@ export const runs = pgTable(
     metrics: jsonb('metrics').$type<Record<string, unknown>[]>().notNull().default([]),
     expects: jsonb('expects').$type<Record<string, unknown>[]>().notNull().default([]),
     error: text('error'),
+    /** Verdict of a failed / error run (ADR-051): judged by the runner, setup groups added at finish (ADR-055). Outlives the result files. */
+    verdict: jsonb('verdict').$type<RunVerdict>(),
     /** none · present · expired */
     resultFiles: text('result_files').notNull().default('none'),
     resultBytes: bigint('result_bytes', { mode: 'number' }).notNull().default(0),

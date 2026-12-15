@@ -9,11 +9,15 @@ import type { Readable } from 'node:stream';
 import { EUTA_VERSION, extractText, flattenSteps, getJsonSchema, parseYaml, type StepResult } from '@euta/core';
 import { describeStep, stepText, type StepDescription } from '@euta/core/describe';
 import {
+  cadenceSchema,
   effectiveRole,
+  environmentUpdateSchema,
   RUN_SOURCES,
   RUN_STATUSES,
   runCreateSchema,
   runListQuerySchema,
+  scheduleCreateSchema,
+  scheduleUpdateSchema,
   type PrecheckProblem,
   type ProjectAction,
   type ProjectRole,
@@ -24,9 +28,9 @@ import * as z from 'zod';
 import type { AppContext } from '../context.js';
 import { environments, projectMembers, projects, runs, schedules, scripts, suites } from '../db/schema.js';
 import { AppError, notFound, parse } from '../http.js';
-import { environmentList } from '../routes/environments.js';
+import { environmentList, updateEnvironment } from '../routes/environments.js';
 import { projectDto, ROLE_LABEL, visibleTo } from '../routes/projects.js';
-import { scheduleDtos } from '../routes/schedules.js';
+import { createSchedule, deleteSchedule, scheduleDtos, updateSchedule } from '../routes/schedules.js';
 import { suiteList } from '../routes/suites.js';
 import { canFor, projectAccessFor, roleIn, type Principal, type ProjectRow } from '../services/access.js';
 import { dailyUsage } from '../services/daily-cap.js';
@@ -34,6 +38,7 @@ import { safeRelPath } from '../services/result-store.js';
 import { cancelRun, childrenOf, createRun, listRunRows, loadRun, planRun, precheckSource, runDetailDto, runDto, type RunRow } from '../services/runs.js';
 import { liveScript, saveScript, scriptPathOf } from '../services/scripts.js';
 import { listScriptRows } from '../services/scripts.js';
+import { verdictBrief, verdictOf } from '../services/verdict.js';
 
 export const MCP_SERVER_NAME = 'euta-cloud';
 
@@ -42,6 +47,8 @@ export const MCP_INSTRUCTIONS =
   'Start with list_projects → get_project (read its testRules and follow them; environments list credential NAMES only). ' +
   'Always read_script before save_script and pass its version as baseVersion; on a conflict, read again and redo the edit. ' +
   'validate_script checks text without saving (engine validation + cloud precheck). run_script only queues a run and returns its id — poll get_run. ' +
+  'A finished run has a verdict (passed · failed = the site differs from the script · blocked = a setup step failed · broken = could not check, e.g. a structural selector or an execution error) — read it before changing a script. ' +
+  'Schedules can be created/changed/deleted; environments: only name and vars (address, allowed domains and test credentials are web/app only). ' +
   'Credentials: write ${secrets.NAME} only inside fill/type values; values live on the server and are never shown. Never ask the user for credential values. ' +
   'Call get_schema for the exact DSL.';
 
@@ -136,6 +143,9 @@ function toolError(e: unknown, ctx: AppContext): CallToolResult {
       case 'RUN_FINISHED':
         message = `이미 끝난 실행입니다 — ${e.message}`;
         break;
+      case 'NAME_TAKEN':
+        message = `이름 중복 — ${e.message}`;
+        break;
       case 'VALIDATION_FAILED':
         message = `입력 오류 — ${e.message}`;
         data.issues = d;
@@ -183,6 +193,7 @@ const runBrief = (r: RunRow) => {
     id: d.id,
     kind: d.kind,
     status: d.status,
+    ...verdictBrief(r),
     flaky: d.flaky,
     target: d.kind === 'suite' ? { suite: d.suite?.name } : { script: d.script?.path, version: d.script?.version },
     environment: d.environment.name,
@@ -243,12 +254,13 @@ export function buildMcpServer(ctx: AppContext, principal: Principal): McpServer
 
   const tool = <S extends z.ZodRawShape>(
     name: string,
-    def: { title: string; description: string; input: S; readOnly?: boolean },
+    // loose: unknown keys reach the handler (to refuse them with a clear message instead of dropping them).
+    def: { title: string; description: string; input: S; readOnly?: boolean; loose?: boolean },
     run: (args: z.infer<z.ZodObject<S>>) => Promise<CallToolResult>,
   ) => {
     server.registerTool(
       name,
-      { title: def.title, description: def.description, inputSchema: z.object(def.input), annotations: { readOnlyHint: !!def.readOnly } },
+      { title: def.title, description: def.description, inputSchema: def.loose ? z.looseObject(def.input) : z.object(def.input), annotations: { readOnlyHint: !!def.readOnly } },
       // The SDK validates args against inputSchema before calling.
       (async (args: z.infer<z.ZodObject<S>>) => {
         try {
@@ -289,7 +301,8 @@ export function buildMcpServer(ctx: AppContext, principal: Principal): McpServer
     {
       title: 'Get a project',
       description:
-        'Project settings, test rules (follow them when writing scripts), environments (name, base URL, vars, allowed domains, credential NAMES only — values are never shown), suites, daily run usage and the actions this token may perform.',
+        'Project settings, test rules (follow them when writing scripts), environments (name, base URL, vars, allowed domains, credential NAMES only — values are never shown), suites, daily run usage and the actions this token may perform. ' +
+        'update_environment changes an environment name and vars; its address, allowed domains and test credentials are changed on the web/app only.',
       input: { projectId },
       readOnly: true,
     },
@@ -503,16 +516,19 @@ export function buildMcpServer(ctx: AppContext, principal: Principal): McpServer
     {
       title: 'Get run details',
       description:
-        'Status, current step, duration, per-step results, failures, failed expects, metrics, error, suite children and the result file list (for get_screenshot / get_artifact).',
+        'Status, verdict of a finished run (passed · failed · blocked · broken with the failing step, reason and target evidence — kept after the result files expire), current step, duration, ' +
+        'per-step results, failures, failed expects, metrics, error, suite children (each with its verdict) and the result file list (for get_screenshot / get_artifact).',
       input: { runId },
       readOnly: true,
     },
     async (a) => {
       const { project, run } = await runAccess(a.runId, 'project.view');
-      const d = runDetailDto(run, run.kind === 'suite' ? await childrenOf(db, run.id) : undefined);
+      const kids = run.kind === 'suite' ? await childrenOf(db, run.id) : undefined;
+      const d = runDetailDto(run);
       const files = run.resultFiles === 'present' ? await ctx.results.list(project.id, run.id) : [];
       return ok({
         ...runBrief(run),
+        ...verdictOf(run),
         projectId: project.id,
         parentRunId: d.parentRunId,
         currentStep: d.currentStep,
@@ -524,7 +540,14 @@ export function buildMcpServer(ctx: AppContext, principal: Principal): McpServer
         failures: d.steps.filter((s) => s.status === 'failed' || s.status === 'error'),
         failedExpects: d.expects.filter((x) => !x.passed),
         metrics: d.metrics,
-        ...(d.children ? { children: d.children.map((c) => ({ id: c.id, status: c.status, script: c.script?.path, durationMs: c.durationMs, summary: c.summary, error: c.error })) } : {}),
+        ...(kids
+          ? {
+              children: kids.map((c) => {
+                const cd = runDto(c);
+                return { id: cd.id, status: cd.status, ...verdictBrief(c), script: cd.script?.path, durationMs: cd.durationMs, summary: cd.summary, error: cd.error };
+              }),
+            }
+          : {}),
         resultFiles: run.resultFiles,
         ...(run.resultFiles === 'expired' ? { note: '파일 만료 — 결과 파일은 보관 기간이 지나 지워졌습니다.' } : {}),
         files: files.slice(0, MAX_LISTED_FILES).map((f) => f.path),
@@ -537,7 +560,7 @@ export function buildMcpServer(ctx: AppContext, principal: Principal): McpServer
     'list_runs',
     {
       title: 'List runs',
-      description: 'Runs of a project, newest first. Filters: target (script path / script id / suite id), environment (name or id), status, source.',
+      description: 'Runs of a project, newest first, each with its verdict in short (passed · failed · blocked · broken). Filters: target (script path / script id / suite id), environment (name or id), status, source.',
       input: {
         projectId,
         target: z.string().max(500).optional(),
@@ -660,15 +683,161 @@ export function buildMcpServer(ctx: AppContext, principal: Principal): McpServer
     },
   );
 
-  // ── Schedules (read only) ───────────────────────────────────────────────
+  // ── Schedules ─────────────────────────────────────────────────────────────
+
+  /** Schedule by id or name (names are not unique — an ambiguous name asks for the id). */
+  const resolveScheduleId = async (project: ProjectRow, ref: string) => {
+    const rows = await db.select({ id: schedules.id, name: schedules.name }).from(schedules).where(eq(schedules.projectId, project.id));
+    const byId = rows.find((s) => s.id === ref);
+    if (byId) return byId.id;
+    const named = rows.filter((s) => s.name === ref);
+    if (named.length === 1) return named[0]!.id;
+    if (named.length > 1) throw new ToolFail(`같은 이름의 예약이 ${named.length}개입니다 — list_schedules 의 id 로 지정하세요: ${ref}`);
+    throw new ToolFail(`예약을 찾을 수 없음: ${ref}`, { schedules: rows.map((s) => s.name) });
+  };
+
+  /** Schedule target: a saved script path or a suite name / id → scriptId | suiteId. */
+  const scheduleTarget = async (project: ProjectRow, a: { scriptPath?: string; suite?: string }) => {
+    if (a.scriptPath !== undefined) return { scriptId: (await liveScript(db, project.id, scriptPathOf(a.scriptPath))).s.id };
+    const rows = await db.select({ id: suites.id }).from(suites).where(and(eq(suites.projectId, project.id), or(eq(suites.id, a.suite!), eq(suites.name, a.suite!))));
+    if (!rows[0]) throw new ToolFail(`테스트 세트(suite)를 찾을 수 없음: ${a.suite}`);
+    return { suiteId: rows[0].id };
+  };
+
+  const scheduleRef = z.string().min(1).max(200).describe('Schedule id or name (from list_schedules).');
+  const scheduleName = z.string().max(200).describe('Schedule name.');
+  const cadence = cadenceSchema.describe(
+    'When it runs (Asia/Seoul): {kind:"hourly",minute} | {kind:"daily",time:"HH:MM"} | {kind:"weekdays",time} | {kind:"weekly",dayOfWeek (0=Sun…6=Sat),time} | {kind:"cron",expression (5 fields)}. Runs must be at least 10 minutes apart.',
+  );
+  const SCHEDULE_RULES =
+    'Same rules as the web: editor or owner; runs at least 10 minutes apart (Asia/Seoul); when it fires, the project daily run cap applies (over the cap the occurrence is recorded as skipped).';
 
   tool(
     'list_schedules',
-    { title: 'List schedules', description: 'Schedules of a project: target, environment, cadence, enabled, next run time and the latest result. (Creating/changing schedules is web/app only.)', input: { projectId }, readOnly: true },
+    {
+      title: 'List schedules',
+      description: 'Schedules of a project: target, environment, cadence, enabled, next run time and the latest result. Change them with create_schedule / update_schedule / delete_schedule.',
+      input: { projectId },
+      readOnly: true,
+    },
     async (a) => {
       const { project } = await access(a.projectId, 'project.view');
       const rows = await db.select().from(schedules).where(eq(schedules.projectId, project.id)).orderBy(asc(schedules.name), asc(schedules.createdAt));
       return ok(await scheduleDtos(ctx, rows));
+    },
+  );
+
+  tool(
+    'create_schedule',
+    {
+      title: 'Create a schedule',
+      description: `Run a saved script (scriptPath) or a suite (suite name or id) on a cadence. Environment: name or id (default: suite default → project default). ${SCHEDULE_RULES}`,
+      input: {
+        projectId,
+        name: scheduleName,
+        scriptPath: z.string().max(500).optional().describe('Saved script path.'),
+        suite: z.string().max(200).optional().describe('Suite name or id (instead of scriptPath).'),
+        environment: z.string().max(200).optional().describe('Environment name or id.'),
+        cadence,
+        enabled: z.boolean().optional().describe('Default true.'),
+      },
+    },
+    async (a) => {
+      if ((a.scriptPath === undefined) === (a.suite === undefined)) throw new ToolFail('"scriptPath" 또는 "suite" 중 하나만 주세요.');
+      const { project, principal: p } = await access(a.projectId, 'schedule.manage');
+      const target = await scheduleTarget(project, a);
+      const environmentId = await resolveEnvironmentId(project, a.environment);
+      const body = parse(scheduleCreateSchema, {
+        name: a.name,
+        ...target,
+        ...(environmentId ? { environmentId } : {}),
+        cadence: a.cadence,
+        ...(a.enabled !== undefined ? { enabled: a.enabled } : {}),
+      });
+      const row = await createSchedule(ctx, p, project, body);
+      return ok((await scheduleDtos(ctx, [row]))[0]);
+    },
+  );
+
+  tool(
+    'update_schedule',
+    {
+      title: 'Change a schedule',
+      description: `Change a schedule's name, target (scriptPath or suite), environment, cadence or enabled — only the fields given. Turning it on or changing the cadence plans the next run from now. ${SCHEDULE_RULES}`,
+      input: {
+        projectId,
+        schedule: scheduleRef,
+        name: scheduleName.optional(),
+        scriptPath: z.string().max(500).optional().describe('New target: saved script path.'),
+        suite: z.string().max(200).optional().describe('New target: suite name or id.'),
+        environment: z.string().max(200).optional().describe('Environment name or id.'),
+        cadence: cadence.optional(),
+        enabled: z.boolean().optional(),
+      },
+    },
+    async (a) => {
+      if (a.scriptPath !== undefined && a.suite !== undefined) throw new ToolFail('"scriptPath" 와 "suite" 는 함께 줄 수 없습니다.');
+      const { project, principal: p } = await access(a.projectId, 'schedule.manage');
+      const scheduleId = await resolveScheduleId(project, a.schedule);
+      const target = a.scriptPath !== undefined || a.suite !== undefined ? await scheduleTarget(project, a) : {};
+      const environmentId = await resolveEnvironmentId(project, a.environment);
+      const body = parse(scheduleUpdateSchema, {
+        ...(a.name !== undefined ? { name: a.name } : {}),
+        ...target,
+        ...(environmentId ? { environmentId } : {}),
+        ...(a.cadence !== undefined ? { cadence: a.cadence } : {}),
+        ...(a.enabled !== undefined ? { enabled: a.enabled } : {}),
+      });
+      if (!Object.keys(body).length) throw new ToolFail('바꿀 내용이 없습니다 — name · scriptPath/suite · environment · cadence · enabled 중 하나 이상을 주세요.');
+      const row = await updateSchedule(ctx, p, project, scheduleId, body);
+      return ok((await scheduleDtos(ctx, [row]))[0]);
+    },
+  );
+
+  tool(
+    'delete_schedule',
+    { title: 'Delete a schedule', description: 'Delete a schedule (its past runs stay). Editor or owner.', input: { projectId, schedule: scheduleRef } },
+    async (a) => {
+      const { project, principal: p } = await access(a.projectId, 'schedule.manage');
+      const row = await deleteSchedule(ctx, p, project, await resolveScheduleId(project, a.schedule));
+      return ok({ deleted: true, id: row.id, name: row.name });
+    },
+  );
+
+  // ── Environments (name · vars only) ───────────────────────────────────────
+
+  tool(
+    'update_environment',
+    {
+      title: 'Change an environment name or variables',
+      description:
+        'Rename an environment and/or replace its variables (vars replaces the whole map — read get_project first and include every variable to keep). ' +
+        'Only name and vars: the address (baseUrl), allowed domains and test credentials are the reference values of the credential protection rule and are changed on the web/app only — passing them is an error. Editor or owner.',
+      input: {
+        projectId,
+        environment: z.string().min(1).max(200).describe('Environment name or id.'),
+        name: z.string().max(200).optional().describe('New name.'),
+        vars: z.record(z.string(), z.string()).optional().describe('All variables after the change (${env.NAME} values). Never put credentials here.'),
+      },
+      loose: true,
+    },
+    async (a) => {
+      const extra = Object.keys(a).filter((k) => !['projectId', 'environment', 'name', 'vars'].includes(k));
+      if (extra.length) {
+        throw new ToolFail(
+          `바꿀 수 없는 항목: ${extra.join(', ')} — update_environment 는 환경 이름 · 변수(vars)만 바꿉니다. 주소 · 허용 도메인 · 테스트 계정은 테스트 계정 보호 규칙(비밀값 입력은 허용 도메인에서만)의 기준값이라 MCP 로 바꾸지 않습니다. 웹 · 앱에서 바꾸세요. 아무것도 바꾸지 않았습니다.`,
+          { code: 'FIELD_NOT_ALLOWED', fields: extra },
+        );
+      }
+      if (a.name === undefined && a.vars === undefined) throw new ToolFail('바꿀 내용이 없습니다 — name 또는 vars 를 주세요.');
+      const { project, principal: p } = await access(a.projectId, 'environment.edit');
+      const envId = (await resolveEnvironmentId(project, a.environment))!;
+      const [row] = await db.select().from(environments).where(and(eq(environments.id, envId), eq(environments.projectId, project.id)));
+      if (!row) throw notFound('environment');
+      // environmentUpdateSchema fills vars with {} when absent — pass vars only when given.
+      const { vars: newVars, ...rest } = parse(environmentUpdateSchema, { ...(a.name !== undefined ? { name: a.name } : {}), ...(a.vars !== undefined ? { vars: a.vars } : {}) });
+      const e = await updateEnvironment(ctx, p, project, row, { ...rest, ...(a.vars !== undefined ? { vars: newVars } : {}) });
+      return ok({ id: e.id, name: e.name, baseUrl: e.baseUrl, vars: e.vars, allowedDomains: e.allowedDomains, isDefault: e.isDefault, credentialNames: e.credentialNames });
     },
   );
 
@@ -691,4 +860,8 @@ export const MCP_TOOL_NAMES = [
   'get_artifact',
   'cancel_run',
   'list_schedules',
+  'create_schedule',
+  'update_schedule',
+  'delete_schedule',
+  'update_environment',
 ] as const;

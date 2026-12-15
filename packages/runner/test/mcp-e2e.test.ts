@@ -26,6 +26,18 @@ steps:
   - expect: { url: /dashboard }
 `;
 
+// Step 3 asks for a button the page names differently ("로그인") → the runner's `euta judge` reads the DOM snapshot.
+const WRONG_BUTTON = `version: 1
+name: MCP verdict
+target:
+  baseUrl: \${env.BASE_URL}
+defaults: { timeout: 3s }
+steps:
+  - goto: /login
+  - fill: { target: { label: 이메일 }, value: "\${secrets.USER_EMAIL}" }
+  - click: { target: { role: button, name: 로그인하기 } }
+`;
+
 describe('remote MCP E2E (MCP client → server → runner → engine → fixture site)', () => {
   let env: TestEnv;
   let site: FixtureServer;
@@ -86,7 +98,32 @@ describe('remote MCP E2E (MCP client → server → runner → engine → fixtur
     expect(log.isError).toBe(false);
     expect(log.content[1]!.text!.length).toBeGreaterThan(0);
     const listed = await mcp.call('list_runs', { projectId: f.pid, target: 'mcp/login.yaml' });
-    expect(listed.data[0]).toMatchObject({ id: runId, status: 'passed' });
+    expect(listed.data[0]).toMatchObject({ id: runId, status: 'passed', verdict: { verdict: 'passed' } });
+
+    const all = rec.results.join('\n');
+    for (const v of [FIXTURE_USER.email, FIXTURE_USER.password, encodeURIComponent(FIXTURE_USER.email)]) {
+      expect(all).not.toContain(v);
+      expect(env.logs.join('\n')).not.toContain(v);
+    }
+  });
+
+  it('a failed run gets its verdict from the runner (euta judge on the DOM snapshots) → get_run · list_runs', async () => {
+    expect((await mcp.call('save_script', { projectId: f.pid, path: 'mcp/verdict.yaml', source: WRONG_BUTTON })).isError).toBe(false);
+    const runId = (await mcp.call('run_script', { projectId: f.pid, scriptPath: 'mcp/verdict.yaml' })).data.runId as string;
+    let run: any;
+    const end = Date.now() + 90_000;
+    while (Date.now() < end) {
+      run = (await mcp.call('get_run', { runId })).data;
+      if (!['queued', 'leased', 'running'].includes(run.status)) break;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    expect(['failed', 'error']).toContain(run.status);
+    expect(run.files).toContain('verdict.json');
+    expect(run.verdict).toMatchObject({ verdict: 'failed', reason: 'wording', stepId: '3', target: { kind: 'user', count: 0 } });
+    expect(JSON.stringify(run.verdict.candidates)).toContain('로그인');
+    const listed = await mcp.call('list_runs', { projectId: f.pid, target: 'mcp/verdict.yaml' });
+    expect(listed.data[0]).toMatchObject({ id: runId, verdict: { verdict: 'failed', reason: 'wording', stepId: '3' } });
+    expect(runnerLogs.join('\n')).toContain('run judged');
 
     const all = rec.results.join('\n');
     for (const v of [FIXTURE_USER.email, FIXTURE_USER.password, encodeURIComponent(FIXTURE_USER.email)]) {
