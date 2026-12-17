@@ -106,32 +106,35 @@ describe('runner E2E (server + runner + engine + fixture site)', () => {
     await site?.close();
   });
 
-  it('a fixture-site login script passes; the result folder matches the engine layout; on-failure recording is dropped', async () => {
+  it('a fixture-site login script passes; the result folder matches the engine layout; a passed run keeps no video/trace/HAR/screenshots (ADR-056)', async () => {
     const id = (await requestRun(env, f, { scriptPath: 'login.yaml' })).body.id;
     const d = await done(id);
     expect(d).toMatchObject({ status: 'passed', resultFiles: 'present', runnerLocation: 'test-lab', summary: { total: 5, passed: 5 } });
     expect(d.steps.map((s: { action: string }) => s.action)).toEqual(['goto', 'fill', 'fill', 'click', 'expect']);
     const files = (await env.req('GET', `/api/projects/${f.pid}/runs/${id}/files`, { cookie: f.viewer.cookie })).body.files.map((x: { path: string }) => x.path);
-    for (const p of ['run.json', 'steps.jsonl', 'run.log', 'report.html', 'network.har', 'console.jsonl']) expect(files).toContain(p);
-    expect(files.some((p: string) => p.startsWith('screenshots/'))).toBe(true);
+    for (const p of ['run.json', 'steps.jsonl', 'run.log', 'report.html', 'console.jsonl']) expect(files).toContain(p);
+    expect(files).not.toContain('network.har');
+    expect(files.some((p: string) => p.startsWith('screenshots/') || p.startsWith('dom/'))).toBe(false);
     expect(files).not.toContain('index.sqlite');
     expect(files).not.toContain('trace.zip');
     expect(files).not.toContain('video/video.webm');
     const runJson = JSON.parse((await env.req('GET', `/api/projects/${f.pid}/runs/${id}/files/run.json`, { cookie: f.viewer.cookie })).text);
-    expect(runJson).toMatchObject({ status: 'passed', record: { video: 'on-failure', trace: 'on-failure' } });
+    expect(runJson).toMatchObject({ status: 'passed', record: { video: false, trace: false, har: false, dom: 'on-failure', screenshots: 'failed-run' } });
     const rep = await env.req('GET', `/api/projects/${f.pid}/runs/${id}/report`, { cookie: f.viewer.cookie });
     const html = await env.req('GET', rep.headers.location as string, { cookie: f.viewer.cookie });
     expect(html.status).toBe(200);
     expect(html.text).toContain('Login /dashboard');
   });
 
-  it('a failing run keeps its on-failure video and trace', async () => {
+  it('a failing run keeps step screenshots (WebP) and DOM snapshots, no video/trace (ADR-056)', async () => {
     const id = (await requestRun(env, f, { scriptPath: 'login-fail.yaml' })).body.id;
     const d = await done(id);
     expect(d.status).toBe('failed');
     const files = (await env.req('GET', `/api/projects/${f.pid}/runs/${id}/files`, { cookie: f.viewer.cookie })).body.files.map((x: { path: string }) => x.path);
-    expect(files).toContain('trace.zip');
-    expect(files).toContain('video/video.webm');
+    expect(files.some((p: string) => /^screenshots\/.*\.webp$/.test(p))).toBe(true);
+    expect(files).toContain('dom/index.json');
+    expect(files).not.toContain('trace.zip');
+    expect(files).not.toContain('video/video.webm');
   });
 
   it('two runs sharing a credential run one after the other; a different credential runs in parallel', async () => {
@@ -216,7 +219,7 @@ describe('runner E2E (server + runner + engine + fixture site)', () => {
     expect(env.logs.length).toBeGreaterThan(20);
     expect(runnerLogs.length).toBeGreaterThan(10);
     const files = filesUnder(env.ctx.config.resultsDir);
-    expect(files.some((p) => p.endsWith('trace.zip'))).toBe(true);
+    expect(files.some((p) => p.endsWith('.webp'))).toBe(true); // failed runs keep step screenshots (no trace in cloud runs, ADR-056)
     const hits: string[] = [];
     for (const n of needles) {
       if (dump.includes(n)) hits.push(`db: ${n}`);

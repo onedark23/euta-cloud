@@ -57,9 +57,12 @@ export interface RunPlan {
   scripts: PlannedScript[];
 }
 
-const recordValue = (v: unknown): RecordValue => (v === true || v === false || v === 'on-failure' ? v : 'on-failure');
+const recordValue = (v: unknown): RecordValue => (v === true || v === false || v === 'on-failure' ? v : false);
 
-/** Effective recording (cloud default `on-failure`, the script's `record` wins) and `--browser`/`--device` defaults. */
+/**
+ * Effective recording (engine `--cloud`, ADR-056: no video unless the script says so, trace always off) and
+ * `--browser`/`--device` defaults.
+ */
 function scriptRunOptions(source: string, project: ProjectRow): Pick<PlannedScript, 'record' | 'browser' | 'device'> {
   const parsed = parseYaml(source);
   const doc = (parsed.value && typeof parsed.value === 'object' ? parsed.value : {}) as {
@@ -67,7 +70,7 @@ function scriptRunOptions(source: string, project: ProjectRow): Pick<PlannedScri
     browser?: { engine?: unknown; device?: unknown };
   };
   return {
-    record: { video: recordValue(doc.record?.video), trace: recordValue(doc.record?.trace) },
+    record: { video: recordValue(doc.record?.video), trace: false },
     browser: typeof doc.browser?.engine === 'string' ? null : project.browser.engine,
     device: typeof doc.browser?.device === 'string' ? null : (project.browser.device ?? null),
   };
@@ -300,7 +303,7 @@ export async function insertPlannedRun(ctx: AppContext, tx: Tx, project: Project
         suiteName: plan.suite.name,
         retryOfRunId: o.retryOfRunId ?? null,
         credentialNames: [...new Set(plan.scripts.flatMap((s) => s.credentialNames))].sort(),
-        record: { video: 'on-failure', trace: 'on-failure' },
+        record: { video: false, trace: false },
       })
       .returning({ id: runs.id });
     topId = parent!.id;

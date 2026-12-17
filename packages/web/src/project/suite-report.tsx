@@ -10,6 +10,7 @@ import { fmtDuration, fmtTime, RUN_STATUS_KO } from '../format';
 import { Link } from '../router';
 import { koSecretRule } from '../script/messages';
 import { fileUrl } from './run-files';
+import { ShotImg } from './shot-img';
 import { projectHref } from './shell';
 import { ExternalLink } from 'lucide-react';
 import { Badge, buttonClass, runTone } from '../ui';
@@ -224,7 +225,7 @@ export function SuiteReport({ run, pid, onShot }: { run: RunDetailDto; pid: stri
             {f.error && <pre data-testid="sr-error">{koSecretRule(f.error)}</pre>}
             {f.screenshot ? (
               <button type="button" className="sr-shot" onClick={() => onShot(fileUrl(pid, f.runId, f.screenshot!))} title="스크린샷 크게 보기" data-testid="sr-shot">
-                <img src={fileUrl(pid, f.runId, f.screenshot)} alt={`${f.order}번 스크립트 ${f.stepId ?? ''}단계 스크린샷`} loading="lazy" />
+                <ShotImg src={fileUrl(pid, f.runId, f.screenshot)} alt={`${f.order}번 스크립트 ${f.stepId ?? ''}단계 스크린샷`} fallback="이 단계의 스크린샷이 없습니다." />
               </button>
             ) : (
               <div className="muted small">이 단계의 스크린샷이 없습니다.</div>

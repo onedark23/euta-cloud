@@ -178,7 +178,7 @@ test.describe('project · script · cloud run · sharing', () => {
     await expect(owner.getByTestId('script-path')).toContainText('v1');
   });
 
-  test('cloud run: precheck → live progress → run detail with screenshots and report → overlay', async () => {
+  test('cloud run: precheck → live progress → run detail (no screenshots for a passed run) and report → overlay', async () => {
     test.setTimeout(150_000);
     await owner.getByTestId('detail-run').click();
     await expect(owner.getByTestId('precheck-ok')).toContainText('USER_EMAIL, USER_PASSWORD');
@@ -197,11 +197,9 @@ test.describe('project · script · cloud run · sharing', () => {
     await expect(owner.getByTestId('run-location')).toHaveText(E2E.runnerLocation);
     await expect(owner.getByTestId('run-step')).toHaveCount(6);
     await expect(owner.getByTestId('run-step').nth(1).getByTestId('step-sentence')).toHaveText("'이메일' 입력란에 🔒USER_EMAIL 입력");
-    await expect(owner.getByTestId('step-shot').first()).toBeVisible({ timeout: 15_000 });
-    await owner.getByTestId('step-shot').first().click();
-    await expect(owner.getByTestId('shot-modal').locator('img')).toHaveJSProperty('complete', true);
-    expect(await owner.getByTestId('shot-modal').locator('img').evaluate((img) => (img as unknown as { naturalWidth: number }).naturalWidth)).toBeGreaterThan(0);
-    await owner.getByTestId('shot-modal').click();
+    // Passed cloud runs keep no step screenshots (record.screenshots: failed-run, ADR-056) — failed ones are checked in the suite report.
+    await expect(owner.getByTestId('step-shot')).toHaveCount(0);
+    await owner.screenshot({ path: 'e2e-results/run-detail-passed-no-shots.png', fullPage: true });
     await expect(owner.getByTestId('run-files')).toContainText('report.html');
     const reportHref = await owner.getByTestId('run-report').getAttribute('href');
     const report = await owner.request.get(reportHref!);
@@ -272,7 +270,7 @@ test.describe('project · script · cloud run · sharing', () => {
     await other.getByTestId('run-row').first().getByRole('link').first().click();
     await expect(other.getByTestId('run-detail')).toHaveAttribute('data-status', 'passed');
     await expect(other.getByTestId('run-rerun')).toHaveCount(0);
-    await expect(other.getByTestId('step-shot').first()).toBeVisible();
+    await expect(other.getByTestId('step-shot')).toHaveCount(0); // passed cloud run: no step screenshots (ADR-056)
 
     await other.getByRole('tab', { name: '설정' }).click();
     await expect(other.getByTestId('webhook-status')).toHaveText('Teams 알림: 설정됨');

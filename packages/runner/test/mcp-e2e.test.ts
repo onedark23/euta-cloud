@@ -90,10 +90,10 @@ describe('remote MCP E2E (MCP client → server → runner → engine → fixtur
     expect(run.steps.map((s: { action: string }) => s.action)).toEqual(['goto', 'fill', 'fill', 'click', 'expect']);
     expect(run.files).toContain('run.log');
 
+    // A passed cloud run keeps no step screenshots (record.screenshots: failed-run, ADR-056).
     const shot = await mcp.call('get_screenshot', { runId, stepId: '5' });
-    expect(shot.isError).toBe(false);
-    expect(shot.content[1]).toMatchObject({ type: 'image', mimeType: 'image/png' });
-    expect(Buffer.from(shot.content[1]!.data!, 'base64').subarray(1, 4).toString()).toBe('PNG');
+    expect(shot.isError).toBe(true);
+    expect(JSON.stringify(shot.content)).toContain('스크린샷이 없습니다');
     const log = await mcp.call('get_artifact', { runId, file: 'run.log' });
     expect(log.isError).toBe(false);
     expect(log.content[1]!.text!.length).toBeGreaterThan(0);
@@ -124,6 +124,10 @@ describe('remote MCP E2E (MCP client → server → runner → engine → fixtur
     const listed = await mcp.call('list_runs', { projectId: f.pid, target: 'mcp/verdict.yaml' });
     expect(listed.data[0]).toMatchObject({ id: runId, verdict: { verdict: 'failed', reason: 'wording', stepId: '3' } });
     expect(runnerLogs.join('\n')).toContain('run judged');
+    const shot = await mcp.call('get_screenshot', { runId, stepId: '3' });
+    expect(shot.isError).toBe(false);
+    expect(shot.content[1]).toMatchObject({ type: 'image', mimeType: 'image/webp' });
+    expect(Buffer.from(shot.content[1]!.data!, 'base64').subarray(8, 12).toString()).toBe('WEBP');
 
     const all = rec.results.join('\n');
     for (const v of [FIXTURE_USER.email, FIXTURE_USER.password, encodeURIComponent(FIXTURE_USER.email)]) {

@@ -204,7 +204,7 @@ describe('schedules API and scheduler', () => {
         requestedByLabel: '예약 — editor',
         actorType: 'schedule',
         timeLimitSec: 3600,
-        record: { video: 'on-failure', trace: 'on-failure' },
+        record: { video: false, trace: false },
         status: 'passed',
         scheduleId: s.id,
         durationMs: ms * 60_000,

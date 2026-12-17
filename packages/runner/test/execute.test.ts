@@ -15,7 +15,7 @@ const run: ClaimedRun = {
   browser: 'firefox',
   device: 'iPhone 13',
   timeLimitMs: 60_000,
-  record: { video: 'on-failure', trace: 'on-failure' },
+  record: { video: false, trace: false },
   credentialNames: ['USER_EMAIL'],
   leaseExpiresAt: new Date().toISOString(),
   heartbeatMs: 5000,

@@ -33,7 +33,7 @@ describe('run precheck', () => {
   it('accepts a valid script and records the credential names', async () => {
     const r = await requestRun(env, f, { scriptPath: 'ok.yaml' });
     expect(r.status).toBe(201);
-    expect(r.body).toMatchObject({ status: 'queued', kind: 'script', source: 'web', credentialNames: ['USER_EMAIL'], timeLimitSec: 21600, record: { video: 'on-failure', trace: 'on-failure' } });
+    expect(r.body).toMatchObject({ status: 'queued', kind: 'script', source: 'web', credentialNames: ['USER_EMAIL'], timeLimitSec: 21600, record: { video: false, trace: false } });
     expect(r.body.script).toMatchObject({ path: 'ok.yaml', version: 1 });
   });
 

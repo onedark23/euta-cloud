@@ -11,6 +11,7 @@ import { fmtBytes, fmtDuration, fmtTime, isActiveRun, keyValuesText, SKIP_REASON
 import { encodePath, Link, navigate } from '../router';
 import { koSecretRule } from '../script/messages';
 import { feedData, useProject, useProjectEvents } from './context';
+import { ShotImg } from './shot-img';
 import { fileUrl, loadRunJsonSteps, parseEventLog, type ConsoleLine, type NetworkFailure, type StepFile } from './run-files';
 import { ProblemList } from './run-panel';
 import { RunTarget } from './runs';
@@ -375,7 +376,7 @@ export function RunDetail({ runId }: { runId: string }) {
                       )}
                       {f?.screenshot && (
                         <button type="button" className="thumb" onClick={() => setShot(fileUrl(pid, run.id, f.screenshot!))} title="스크린샷 크게 보기" data-testid="step-shot">
-                          <img src={fileUrl(pid, run.id, f.screenshot)} alt={`${s.stepId}번 단계 스크린샷`} loading="lazy" />
+                          <ShotImg src={fileUrl(pid, run.id, f.screenshot)} alt={`${s.stepId}번 단계 스크린샷`} />
                         </button>
                       )}
                     </div>

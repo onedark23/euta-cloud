@@ -163,7 +163,7 @@ async function placeholderRow(tx: Tx, s: ScheduleRow, project: ProjectRow, occur
     requestedByLabel: actor.label,
     actorType: actor.type,
     timeLimitSec: s.timeLimitSec ?? project.runTimeLimitSec,
-    record: { video: 'on-failure' as const, trace: 'on-failure' as const },
+    record: { video: false, trace: false },
     scheduleId: s.id,
     scheduledFor: occurrence,
     createdAt: now,
